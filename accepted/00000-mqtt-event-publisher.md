@@ -229,8 +229,10 @@ A new class `MqttPublisherService` encapsulates all broker communication.
 - Wrap each payload in a standard envelope containing `eventId`,
   `timestamp`, `topic`, and `data`.
 - Publish messages at QoS 1 (at least once delivery).
-- Handle reconnection automatically via the Paho `automaticReconnect`
-  option.
+- Reconnect after a lost connection on its own daemon thread, retrying
+  every 10 seconds. Paho's `automaticReconnect` is not used: its timer
+  thread is not stopped by `close()` and can keep Tomcat from shutting
+  down.
 - Provide a clean `shutdown()` method for graceful teardown.
 
 **Key design decisions:**
@@ -261,10 +263,11 @@ A new class `MqttPublisherService` encapsulates all broker communication.
    property `uyuni.mqtt.broker.url`.
 
 4. **Graceful degradation.** If the broker is unavailable at startup or
-   disconnects at runtime, events are logged and skipped. The reactor
-   continues to process events normally. When the broker becomes
-   available again, Paho reconnects automatically and new events are
-   published.
+   disconnects at runtime, events are kept in order in a queue bounded by
+   `uyuni.mqtt.queue.limit`, dropping the oldest when it is full. The
+   reactor continues to process events normally. When the broker becomes
+   available again, the publisher reconnects and sends the queued events
+   first. Events still queued when Tomcat stops are lost.
 
 5. **Envelope pattern.** Every published message includes a UUID
    `eventId` for deduplication (relevant at QoS 1, which may redeliver)
@@ -320,7 +323,7 @@ there is a single payload contract across all nine topics.
 
 Each event exposes only the fields relevant to external consumers; internal
 implementation details are not published. `MinionRegisteredEvent`, for example,
-emits `minionId`, `machineId` and `saltbootInitrd`, not the underlying event
+emits `minionId`, `serverId`, `machineId` and `saltbootInitrd`, not the underlying event
 message object. The activation key is deliberately excluded: it can be used to
 register systems, so it is a credential, and a broadcast topic would hand it to
 every subscriber.
@@ -345,7 +348,7 @@ flowchart TD
     msg["EventMessage received"] --> null_check{"msg == null?"}
     null_check -- Yes --> discard["Return (no-op)"]
     null_check -- No --> reg{"instanceof<br/>RegisterMinionEventMessage?"}
-    reg -- Yes --> handle_reg["Extract: minionId, machineId,<br/>saltbootInitrd<br/>→ uyuni/&lt;fqdn&gt;/systems/registered"]
+    reg -- Yes --> handle_reg["Extract: minionId, serverId,<br/>machineId, saltbootInitrd<br/>→ uyuni/&lt;fqdn&gt;/systems/registered"]
     reg -- No --> job{"instanceof<br/>JobReturnEventMessage?"}
     job -- Yes --> handle_job["Extract: minionId, jid,<br/>fun, success, retcode<br/>→ uyuni/&lt;fqdn&gt;/jobs/returned"]
     job -- No --> apply{"instanceof<br/>ApplyStatesEventMessage?"}
@@ -449,6 +452,7 @@ Every message published to the broker has a consistent JSON envelope:
   "topic": "uyuni/uyuni.example.com/systems/registered",
   "data": {
     "minionId": "web-server-01.example.com",
+    "serverId": 1000010000,
     "machineId": "550e8400-e29b-41d4-a716-446655440000",
     "saltbootInitrd": false
   }
@@ -462,6 +466,7 @@ Every message published to the broker has a consistent JSON envelope:
 | Field            | Type    | Description                                  |
 |------------------|---------|----------------------------------------------|
 | `minionId`       | String  | Salt minion ID                               |
+| `serverId`       | Long    | Uyuni system ID, the ID API calls take (absent if registration failed) |
 | `machineId`      | String  | Hardware machine ID (from grains, if present) |
 | `saltbootInitrd` | Boolean | Whether this is a Saltboot PXE registration   |
 
@@ -555,7 +560,7 @@ scheduled alignment finishes is left for a follow-up.
 | `uyuni.mqtt.qos`              | `1`                      | MQTT Quality of Service level (0, 1, or 2) to use for publish|
 | `uyuni.mqtt.queue.limit`      | `10000`                  | Bounded event queue capacity to prevent memory buildup       |
 
-The properties are read via `System.getProperty()` (credentials can also be loaded via `UYUNI_MQTT_BROKER_USERNAME` and `UYUNI_MQTT_BROKER_PASSWORD` environment variables) and can be set in the Tomcat startup configuration or via JVM arguments.
+The properties are read via `System.getProperty()` (credentials can also be loaded via `UYUNI_MQTT_BROKER_USERNAME` and `UYUNI_MQTT_BROKER_PASSWORD` environment variables) and can be set in the Tomcat startup configuration or via JVM arguments. The password should be passed as the environment variable, exported from a file in `/etc/tomcat/conf.d/`, because a `-D` option is visible on the process command line.
 
 ### Broker side
 
@@ -581,9 +586,9 @@ are configurable. The Uyuni server therefore authenticates as `uyuni-publisher`.
 ```mermaid
 flowchart LR
     subgraph "Failure Scenario"
-        A["Broker down<br/>at startup"] --> B["Events skipped<br/>(logged at WARN)"]
-        B --> C["Paho auto-reconnects<br/>when broker returns"]
-        C --> D["Events resume<br/>normally"]
+        A["Broker down<br/>at startup"] --> B["Events queued<br/>(bounded)"]
+        B --> C["Publisher retries<br/>every 10 seconds"]
+        C --> D["Queued events sent<br/>in order"]
     end
 
     subgraph "Reactor Impact"
@@ -595,9 +600,9 @@ flowchart LR
 
 | Scenario                     | Behavior                                        |
 |------------------------------|-------------------------------------------------|
-| Broker not running at start  | Logged as error. Reactor starts normally.        |
-| Broker goes down at runtime  | Events skipped with warning. Auto-reconnect.     |
-| Broker comes back up         | Paho reconnects automatically. Events resume.    |
+| Broker not running at start  | Logged as warning. Reactor starts normally. Events queued, retry every 10 seconds. |
+| Broker goes down at runtime  | Events queued, oldest dropped when the queue is full. Reconnect every 10 seconds. |
+| Broker comes back up         | Queued events sent in order, then new ones.      |
 | Malformed event data         | Caught, logged. Other events unaffected.         |
 | Paho library throws          | Caught, logged. Reactor pipeline unaffected.     |
 
