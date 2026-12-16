@@ -438,7 +438,7 @@ levels using MQTT wildcards:
 - `uyuni/+/systems/#` — system lifecycle events from all instances
 - `uyuni/uyuni.example.com/jobs/#` — only job events from one instance
 - `uyuni/+/users/created` — user creation notifications from all instances
-- `uyuni/+/clm/#` — Content Lifecycle Management events (builds started/completed) from all instances
+- `uyuni/+/clm/#` — Content Lifecycle Management build start events from all instances
 
 ## Message Envelope Format
 
