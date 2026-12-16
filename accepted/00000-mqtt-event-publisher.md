@@ -498,9 +498,10 @@ putting it on a broadcast topic would distribute a credential.
 | Field       | Type   | Description                        |
 |-------------|--------|------------------------------------|
 | `machineId` | String | Target machine ID                  |
-| `grains`    | Object | Salt grains from the deployed host |
+| `grains`    | Object | `os`, `osrelease` and `osarch` of the deployed host |
 
-*Performance Note on Grains:* Because image deployments are relatively rare operational lifecycle events, the transient CPU and memory overhead of serializing the full `grains` map is negligible. Under extremely constrained environments, administrators can filter out the image deployment events entirely using `uyuni.mqtt.events.enabled`.
+Only these grains are published. Custom grains can hold secrets, and every
+subscriber receives the event.
 
 **`uyuni/<fqdn>/batches/started`**
 
